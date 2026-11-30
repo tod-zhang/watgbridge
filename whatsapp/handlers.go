@@ -30,10 +30,13 @@ import (
 
 // Album buffering for grouping multiple media items
 type MediaItem struct {
-	Type    string
-	Data    []byte
-	Caption string
-	Spoiler bool
+	Type      string
+	Data      []byte
+	Caption   string
+	Spoiler   bool
+	MsgID     string
+	SenderStr string
+	Header    string
 }
 
 type AlbumBuffer struct {
@@ -750,6 +753,7 @@ func MessageFromOthersEventHandler(text string, v *events.Message, isEdited bool
 		logger:       logger,
 		tgBot:        tgBot,
 		waClient:     waClient,
+		headerHTML:   bridgedText,
 		bridgedText:  bridgedText,
 		replyToMsgId: replyToMsgId,
 		threadId:     threadId,
@@ -1779,37 +1783,7 @@ func UserAboutEventHandler(v *events.UserAbout) {
 // ============================================================
 
 func RevokedMessageEventHandler(v *events.Message) {
-	var (
-		cfg         = state.State.Config
-		tgBot       = state.State.TelegramBot
-		protocolMsg = v.Message.GetProtocolMessage()
-		waMsgId     = protocolMsg.GetKey().GetID()
-		waChatId    = v.Info.Chat.String()
-	)
-
-	if !cfg.WhatsApp.SendRevokedMessageUpdates {
-		return
-	}
-
-	deleter := v.Info.MessageSource.Sender
-	var deleterName string
-	if v.Info.IsFromMe {
-		deleterName = "you"
-	} else {
-		deleterName = utils.WaGetContactName(deleter)
-	}
-
-	tgChatId, tgThreadId, tgMsgId, err := database.MsgIdGetTgFromWa(waMsgId, waChatId)
-	if err != nil || tgChatId == 0 || tgThreadId == 0 || tgMsgId == 0 {
-		return
-	}
-
-	tgBot.SendMessage(tgChatId,
-		fmt.Sprintf("<i>This message was revoked by %s</i>", html.EscapeString(deleterName)),
-		&gotgbot.SendMessageOpts{
-			MessageThreadId: tgThreadId,
-			ReplyParameters: &gotgbot.ReplyParameters{MessageId: tgMsgId},
-		})
+	handleRevokedMessageInPlace(v)
 }
 
 // ============================================================
@@ -2247,7 +2221,15 @@ func (bc *bridgeContext) addMediaToAlbum(v *events.Message, typ string, data []b
 	buf.Mu.Lock()
 	defer buf.Mu.Unlock()
 
-	buf.Items = append(buf.Items, MediaItem{typ, data, caption, spoiler})
+	buf.Items = append(buf.Items, MediaItem{
+		Type:      typ,
+		Data:      data,
+		Caption:   caption,
+		Spoiler:   spoiler,
+		MsgID:     bc.msgId,
+		SenderStr: bc.senderStr,
+		Header:    bc.headerHTML,
+	})
 
 	if len(buf.Items) >= buf.Expected && buf.Expected > 0 {
 		if buf.Timer != nil {
@@ -2283,25 +2265,50 @@ func (bc *bridgeContext) sendAlbumToTelegram(items []MediaItem) {
 
 	if len(items) == 1 {
 		item := items[0]
-		cap := bc.bridgedText
+		header := item.Header
+		if header == "" {
+			header = bc.headerHTML
+		}
+		cap := header
 		addCaption(&cap, item.Caption)
+		var sentMsg *gotgbot.Message
 		if item.Type == "photo" {
-			bc.tgBot.SendPhoto(bc.cfg.Telegram.TargetChatID, &gotgbot.FileReader{Data: bytes.NewReader(item.Data)},
+			sentMsg, _ = bc.tgBot.SendPhoto(bc.cfg.Telegram.TargetChatID, &gotgbot.FileReader{Data: bytes.NewReader(item.Data)},
 				&gotgbot.SendPhotoOpts{Caption: cap, HasSpoiler: item.Spoiler, ReplyParameters: utils.TgMakeReplyParameters(bc.replyToMsgId, 0), MessageThreadId: bc.threadId})
 		} else {
-			bc.tgBot.SendVideo(bc.cfg.Telegram.TargetChatID, &gotgbot.FileReader{Data: bytes.NewReader(item.Data)},
+			sentMsg, _ = bc.tgBot.SendVideo(bc.cfg.Telegram.TargetChatID, &gotgbot.FileReader{Data: bytes.NewReader(item.Data)},
 				&gotgbot.SendVideoOpts{Caption: cap, HasSpoiler: item.Spoiler, ReplyParameters: utils.TgMakeReplyParameters(bc.replyToMsgId, 0), MessageThreadId: bc.threadId})
 		}
+		waMsgId := item.MsgID
+		if waMsgId == "" {
+			waMsgId = bc.msgId
+		}
+		senderStr := item.SenderStr
+		if senderStr == "" {
+			senderStr = bc.senderStr
+		}
+		bc.savePairWithContent(sentMsg, waMsgId, senderStr, header, strings.TrimPrefix(cap, header))
 		return
 	}
 
+	headers := make([]string, len(items))
+	captions := make([]string, len(items))
 	medias := make([]gotgbot.InputMedia, len(items))
 	for i, item := range items {
+		header := ""
 		cap := ""
 		if i == 0 {
-			cap = bc.bridgedText
+			header = item.Header
+			if header == "" {
+				header = bc.headerHTML
+			}
+			cap = header
+			addCaption(&cap, item.Caption)
+		} else if item.Caption != "" {
 			addCaption(&cap, item.Caption)
 		}
+		headers[i] = header
+		captions[i] = cap
 
 		if item.Type == "photo" {
 			m := &gotgbot.InputMediaPhoto{Media: &gotgbot.FileReader{Data: bytes.NewReader(item.Data)}, HasSpoiler: item.Spoiler, Caption: cap, ParseMode: gotgbot.ParseModeHTML}
@@ -2320,9 +2327,25 @@ func (bc *bridgeContext) sendAlbumToTelegram(items []MediaItem) {
 		return
 	}
 
-	for _, msg := range msgs {
-		if msg.MessageId != 0 {
-			database.MsgIdAddNewPair(bc.msgId, bc.senderStr, bc.chatStr, bc.cfg.Telegram.TargetChatID, msg.MessageId, msg.MessageThreadId)
+	for i, msg := range msgs {
+		if msg.MessageId == 0 {
+			continue
 		}
+		waMsgId := bc.msgId
+		senderStr := bc.senderStr
+		header := ""
+		body := ""
+		if i < len(items) {
+			if items[i].MsgID != "" {
+				waMsgId = items[i].MsgID
+			}
+			if items[i].SenderStr != "" {
+				senderStr = items[i].SenderStr
+			}
+			header = headers[i]
+			body = strings.TrimPrefix(captions[i], header)
+		}
+		msgCopy := msg
+		bc.savePairWithContent(&msgCopy, waMsgId, senderStr, header, body)
 	}
 }

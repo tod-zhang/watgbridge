@@ -65,6 +65,11 @@ func MsgIdAddNewPair(waMsgId, participantId, waChatId string, tgChatId, tgMsgId,
 }
 
 func MsgIdGetTgFromWa(waMsgId, waChatId string) (int64, int64, int64, error) {
+	bridgePair, err := MsgIdGetPairFromWa(waMsgId, waChatId)
+	return bridgePair.TgChatId, bridgePair.TgThreadId, bridgePair.TgMsgId, err
+}
+
+func MsgIdGetPairFromWa(waMsgId, waChatId string) (MsgIdPair, error) {
 
 	db := state.State.Database
 
@@ -77,7 +82,26 @@ func MsgIdGetTgFromWa(waMsgId, waChatId string) (int64, int64, int64, error) {
 	} else if len(candidates) > 1 {
 		res = db.Where("id = ?  AND wa_chat_id = ?", waMsgId, waChatId).Find(&bridgePair)
 	}
-	return bridgePair.TgChatId, bridgePair.TgThreadId, bridgePair.TgMsgId, res.Error
+	return bridgePair, res.Error
+}
+
+func MsgIdSaveBridgeContent(waMsgId, waChatId, tgHeader, tgBody, tgMediaType, tgFileId string) error {
+	db := state.State.Database
+
+	updates := map[string]any{
+		"tg_header": tgHeader,
+		"tg_body":   tgBody,
+	}
+	if tgMediaType != "" {
+		updates["tg_media_type"] = tgMediaType
+	}
+	if tgFileId != "" {
+		updates["tg_file_id"] = tgFileId
+	}
+
+	return db.Model(&MsgIdPair{}).
+		Where("id = ? AND wa_chat_id = ?", waMsgId, waChatId).
+		Updates(updates).Error
 }
 
 func MsgIdGetWaFromTg(tgChatId, tgMsgId, tgThreadId int64) (msgId, participantId, chatId string, err error) {

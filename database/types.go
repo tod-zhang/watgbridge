@@ -18,8 +18,14 @@ type MsgIdPair struct {
 	TgThreadId int64
 	TgMsgId    int64
 
-	MarkRead sql.NullBool
+	MarkRead    sql.NullBool
 	AutoReacted bool
+
+	// Snapshot of bridged Telegram message content for in-place revoke formatting
+	TgHeader    string
+	TgBody      string
+	TgMediaType string
+	TgFileId    string
 }
 
 type ChatThreadPair struct {

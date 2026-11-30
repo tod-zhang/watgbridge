@@ -3,6 +3,7 @@ package whatsapp
 import (
 	"fmt"
 	"html"
+	"strings"
 	"time"
 
 	"watgbridge/database"
@@ -24,6 +25,7 @@ type bridgeContext struct {
 	logger       *zap.Logger
 	tgBot        *gotgbot.Bot
 	waClient     *whatsmeow.Client
+	headerHTML   string
 	bridgedText  string
 	replyToMsgId int64
 	threadId     int64
@@ -33,30 +35,45 @@ type bridgeContext struct {
 	replyMarkup  gotgbot.InlineKeyboardMarkup
 }
 
-// savePair persists the WA↔TG message-ID mapping if the Telegram message
-// was sent successfully.
+// savePair persists the WA↔TG message-ID mapping and bridged content snapshot
+// if the Telegram message was sent successfully.
 func (bc *bridgeContext) savePair(sentMsg *gotgbot.Message) {
-	if sentMsg != nil && sentMsg.MessageId != 0 {
-		database.MsgIdAddNewPair(
-			bc.msgId, bc.senderStr, bc.chatStr,
-			bc.cfg.Telegram.TargetChatID,
-			sentMsg.MessageId, sentMsg.MessageThreadId,
-		)
+	headerHTML := bc.headerHTML
+	bodyHTML := bc.bridgedText
+	if headerHTML != "" && strings.HasPrefix(bc.bridgedText, headerHTML) {
+		bodyHTML = strings.TrimPrefix(bc.bridgedText, headerHTML)
+	} else {
+		headerHTML = ""
 	}
+	bc.savePairWithContent(sentMsg, bc.msgId, bc.senderStr, headerHTML, bodyHTML)
+}
+
+func (bc *bridgeContext) savePairWithContent(sentMsg *gotgbot.Message, waMsgId, senderStr, headerHTML, bodyHTML string) {
+	if sentMsg == nil || sentMsg.MessageId == 0 {
+		return
+	}
+	_ = database.MsgIdAddNewPair(
+		waMsgId, senderStr, bc.chatStr,
+		bc.cfg.Telegram.TargetChatID,
+		sentMsg.MessageId, sentMsg.MessageThreadId,
+	)
+	mediaType, fileId := extractTelegramMediaMeta(sentMsg)
+	_ = database.MsgIdSaveBridgeContent(waMsgId, bc.chatStr, headerHTML, bodyHTML, mediaType, fileId)
 }
 
 // sendFallbackText sends a text-only message (header + extra info) to
 // Telegram and saves the pair. Used when media cannot be sent.
 func (bc *bridgeContext) sendFallbackText(extraText string) {
+	fullText := bc.bridgedText + extraText
 	sentMsg, _ := bc.tgBot.SendMessage(
 		bc.cfg.Telegram.TargetChatID,
-		bc.bridgedText+extraText,
+		fullText,
 		&gotgbot.SendMessageOpts{
 			ReplyParameters: utils.TgMakeReplyParameters(bc.replyToMsgId, 0),
 			MessageThreadId: bc.threadId,
 		},
 	)
-	bc.savePair(sentMsg)
+	bc.savePairWithContent(sentMsg, bc.msgId, bc.senderStr, bc.headerHTML, strings.TrimPrefix(fullText, bc.headerHTML))
 }
 
 // addCaption appends a caption (truncated at 1020 chars if needed) to
