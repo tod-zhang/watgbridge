@@ -1,0 +1,335 @@
+name: Monitor Upstream watgbridge
+
+on:
+  schedule:
+    # Check upstream akshettrj/watgbridge every 6 hours
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      test_notify:
+        description: "Send a test Telegram notification even if already up to date"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+
+concurrency:
+  group: upstream-sync
+  cancel-in-progress: false
+
+jobs:
+  check-upstream:
+    runs-on: ubuntu-latest
+    env:
+      UPSTREAM_REPO: akshettrj/watgbridge
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+      TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+
+    steps:
+      - name: Checkout fork
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Fetch upstream and detect updates
+        id: check
+        run: |
+          git remote add upstream "https://github.com/${UPSTREAM_REPO}.git"
+          git fetch upstream main --tags
+
+          UPSTREAM_SHA=$(git rev-parse upstream/main)
+          UPSTREAM_SHORT=$(git rev-parse --short upstream/main)
+          LOCAL_SHORT=$(git rev-parse --short HEAD)
+          LATEST_TAG=$(git describe --tags --abbrev=0 upstream/main 2>/dev/null || echo "")
+
+          echo "upstream_sha=$UPSTREAM_SHA" >> "$GITHUB_OUTPUT"
+          echo "upstream_short=$UPSTREAM_SHORT" >> "$GITHUB_OUTPUT"
+          echo "local_short=$LOCAL_SHORT" >> "$GITHUB_OUTPUT"
+          echo "latest_tag=$LATEST_TAG" >> "$GITHUB_OUTPUT"
+
+          if git merge-base --is-ancestor "$UPSTREAM_SHA" HEAD; then
+            echo "has_updates=false" >> "$GITHUB_OUTPUT"
+            echo "Already up to date with upstream/main ($UPSTREAM_SHORT, $LATEST_TAG)."
+            exit 0
+          fi
+
+          COUNT=$(git rev-list --count HEAD..upstream/main)
+          echo "has_updates=true" >> "$GITHUB_OUTPUT"
+          echo "commit_count=$COUNT" >> "$GITHUB_OUTPUT"
+
+          {
+            echo "commits<<EOF_COMMITS"
+            git log --oneline -n 15 HEAD..upstream/main
+            echo "EOF_COMMITS"
+          } >> "$GITHUB_OUTPUT"
+
+          # Deduplication: check if open PR or open conflict issue already recorded this upstream SHA
+          MARKER="<!-- upstream-sha: ${UPSTREAM_SHA} -->"
+          ALREADY="false"
+          PR_BODY=$(gh pr list --head upstream-sync --state open --json body --jq '.[0].body // ""')
+          if [[ "$PR_BODY" == *"$MARKER"* ]]; then
+            ALREADY="true"
+          fi
+          ISSUE_BODY=$(gh issue list --state open --search "[Upstream Conflict] in:title" --json body --jq '.[0].body // ""')
+          if [[ "$ISSUE_BODY" == *"$MARKER"* ]]; then
+            ALREADY="true"
+          fi
+          echo "already_notified=$ALREADY" >> "$GITHUB_OUTPUT"
+
+      - name: Send test notification when already up to date
+        if: steps.check.outputs.has_updates == 'false' && inputs.test_notify == true
+        run: |
+          python3 - <<'PY'
+          import html, json, os, urllib.request
+
+          token = os.environ.get("TG_BOT_TOKEN", "").strip()
+          chat_id = os.environ.get("TG_CHAT_ID", "").strip()
+          if not token or not chat_id:
+              raise SystemExit("TG_BOT_TOKEN or TG_CHAT_ID secret is missing")
+
+          tag = os.environ.get("LATEST_TAG", "") or os.environ.get("UPSTREAM_SHORT", "")
+          msg = (
+              "✅ <b>watgbridge 上游監控測試成功</b>\n\n"
+              f"目前你的 fork（<code>tod-zhang/watgbridge</code>）已包含上游最新進度（<code>{html.escape(tag)}</code>）。\n"
+              "之後每 6 小時會自動檢查一次；一旦上游發新版，會自動預試合併、跑完編譯與測試，並第一時間在這裡通知你。"
+          )
+          payload = json.dumps({
+              "chat_id": chat_id,
+              "text": msg,
+              "parse_mode": "HTML",
+              "disable_web_page_preview": True,
+          }).encode("utf-8")
+          req = urllib.request.Request(
+              f"https://api.telegram.org/bot{token}/sendMessage",
+              data=payload,
+              headers={"Content-Type": "application/json"},
+          )
+          with urllib.request.urlopen(req, timeout=20) as resp:
+              body = json.loads(resp.read().decode("utf-8"))
+              if not body.get("ok"):
+                  raise SystemExit(f"Telegram API error: {body}")
+          print("Test Telegram notification sent.")
+          PY
+        env:
+          LATEST_TAG: ${{ steps.check.outputs.latest_tag }}
+          UPSTREAM_SHORT: ${{ steps.check.outputs.upstream_short }}
+
+      - name: Set up Go
+        if: steps.check.outputs.has_updates == 'true' && (steps.check.outputs.already_notified == 'false' || inputs.test_notify == true)
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+
+      - name: Attempt merge, test, and build
+        if: steps.check.outputs.has_updates == 'true' && (steps.check.outputs.already_notified == 'false' || inputs.test_notify == true)
+        id: merge
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          git checkout -B upstream-sync HEAD
+
+          if git merge --no-edit upstream/main; then
+            echo "merge_ok=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "merge_ok=false" >> "$GITHUB_OUTPUT"
+            {
+              echo "conflicts<<EOF_CONFLICTS"
+              git diff --name-only --diff-filter=U
+              echo "EOF_CONFLICTS"
+            } >> "$GITHUB_OUTPUT"
+            git merge --abort
+            exit 0
+          fi
+
+          TEST_OK=true
+          if ! go test ./... > /tmp/test.log 2>&1; then
+            TEST_OK=false
+          fi
+          if ! go build -o /tmp/watgbridge-ci . > /tmp/build.log 2>&1; then
+            TEST_OK=false
+          fi
+          rm -f /tmp/watgbridge-ci
+          echo "test_ok=$TEST_OK" >> "$GITHUB_OUTPUT"
+
+          if [[ "$TEST_OK" == "false" ]]; then
+            {
+              echo "error_tail<<EOF_ERR"
+              tail -n 30 /tmp/test.log /tmp/build.log 2>/dev/null || true
+              echo "EOF_ERR"
+            } >> "$GITHUB_OUTPUT"
+          fi
+
+          git push --force origin upstream-sync
+
+      - name: Open or update Pull Request (clean merge)
+        if: steps.merge.outputs.merge_ok == 'true'
+        id: pr
+        env:
+          UPSTREAM_SHA: ${{ steps.check.outputs.upstream_sha }}
+          UPSTREAM_SHORT: ${{ steps.check.outputs.upstream_short }}
+          LATEST_TAG: ${{ steps.check.outputs.latest_tag }}
+          COMMIT_COUNT: ${{ steps.check.outputs.commit_count }}
+          COMMITS: ${{ steps.check.outputs.commits }}
+          TEST_OK: ${{ steps.merge.outputs.test_ok }}
+          ERROR_TAIL: ${{ steps.merge.outputs.error_tail }}
+        run: |
+          VER="${LATEST_TAG:-$UPSTREAM_SHORT}"
+          TITLE="chore: sync upstream watgbridge (${VER})"
+          STATUS_LINE="✅ 合併無衝突，\`go test ./...\` 與 \`go build\` 均已通過"
+          ERR_SECTION=""
+          if [[ "$TEST_OK" != "true" ]]; then
+            STATUS_LINE="⚠️ 合併無衝突，但編譯或測試失敗（請檢查下方錯誤日誌）"
+            ERR_SECTION=$'\n### 錯誤摘要\n```\n'"${ERROR_TAIL}"$'\n```\n'
+          fi
+
+          BODY=$(cat <<EOF_BODY
+          <!-- upstream-sha: ${UPSTREAM_SHA} -->
+          上游 \`${UPSTREAM_REPO}\` 有 **${COMMIT_COUNT}** 個新提交（最新標籤：\`${VER}\`，commit \`${UPSTREAM_SHORT}\`）。
+
+          - 預檢結果：${STATUS_LINE}
+          - 上游完整變更：https://github.com/${UPSTREAM_REPO}/commits/main
+
+          ### 上游新提交
+          \`\`\`
+          ${COMMITS}
+          \`\`\`
+          ${ERR_SECTION}
+          確認要更新線上服務時，合併此 PR 並在 \`hostdzire\` 執行 \`cd /opt/watgbridge && git pull && docker compose up -d --build\`（或直接請 AI 幫你完成）。
+          EOF_BODY
+          )
+
+          EXISTING=$(gh pr list --head upstream-sync --state open --json number --jq '.[0].number // ""')
+          if [[ -n "$EXISTING" ]]; then
+            gh pr edit "$EXISTING" --title "$TITLE" --body "$BODY"
+            URL=$(gh pr view "$EXISTING" --json url --jq '.url')
+          else
+            URL=$(gh pr create --base main --head upstream-sync --title "$TITLE" --body "$BODY")
+          fi
+          echo "url=$URL" >> "$GITHUB_OUTPUT"
+
+      - name: Open or update Conflict Issue (merge conflict)
+        if: steps.merge.outputs.merge_ok == 'false'
+        id: issue
+        env:
+          UPSTREAM_SHA: ${{ steps.check.outputs.upstream_sha }}
+          UPSTREAM_SHORT: ${{ steps.check.outputs.upstream_short }}
+          LATEST_TAG: ${{ steps.check.outputs.latest_tag }}
+          COMMIT_COUNT: ${{ steps.check.outputs.commit_count }}
+          COMMITS: ${{ steps.check.outputs.commits }}
+          CONFLICTS: ${{ steps.merge.outputs.conflicts }}
+        run: |
+          VER="${LATEST_TAG:-$UPSTREAM_SHORT}"
+          TITLE="[Upstream Conflict] watgbridge 上游更新 (${VER})"
+          BODY=$(cat <<EOF_BODY
+          <!-- upstream-sha: ${UPSTREAM_SHA} -->
+          上游 \`${UPSTREAM_REPO}\` 有 **${COMMIT_COUNT}** 個新提交（最新標籤：\`${VER}\`，commit \`${UPSTREAM_SHORT}\`），但自動預合併發生衝突，未動用線上服務。
+
+          ### 衝突檔案
+          \`\`\`
+          ${CONFLICTS}
+          \`\`\`
+
+          ### 上游新提交
+          \`\`\`
+          ${COMMITS}
+          \`\`\`
+
+          可以直接請 AI 幫你解決衝突、跑完測試並更新到 \`hostdzire\`。
+          EOF_BODY
+          )
+
+          EXISTING=$(gh issue list --state open --search "[Upstream Conflict] in:title" --json number --jq '.[0].number // ""')
+          if [[ -n "$EXISTING" ]]; then
+            gh issue edit "$EXISTING" --title "$TITLE" --body "$BODY"
+            URL=$(gh issue view "$EXISTING" --json url --jq '.url')
+          else
+            URL=$(gh issue create --title "$TITLE" --body "$BODY")
+          fi
+          echo "url=$URL" >> "$GITHUB_OUTPUT"
+
+      - name: Notify Telegram
+        if: steps.check.outputs.has_updates == 'true' && (steps.check.outputs.already_notified == 'false' || inputs.test_notify == true)
+        env:
+          UPSTREAM_SHORT: ${{ steps.check.outputs.upstream_short }}
+          LATEST_TAG: ${{ steps.check.outputs.latest_tag }}
+          COMMIT_COUNT: ${{ steps.check.outputs.commit_count }}
+          COMMITS: ${{ steps.check.outputs.commits }}
+          MERGE_OK: ${{ steps.merge.outputs.merge_ok }}
+          TEST_OK: ${{ steps.merge.outputs.test_ok }}
+          CONFLICTS: ${{ steps.merge.outputs.conflicts }}
+          PR_URL: ${{ steps.pr.outputs.url }}
+          ISSUE_URL: ${{ steps.issue.outputs.url }}
+        run: |
+          python3 - <<'PY'
+          import html, json, os, urllib.request
+
+          token = os.environ.get("TG_BOT_TOKEN", "").strip()
+          chat_id = os.environ.get("TG_CHAT_ID", "").strip()
+          if not token or not chat_id:
+              print("TG_BOT_TOKEN or TG_CHAT_ID not configured; skipping Telegram notification.")
+              raise SystemExit(0)
+
+          ver = os.environ.get("LATEST_TAG", "") or os.environ.get("UPSTREAM_SHORT", "")
+          count = os.environ.get("COMMIT_COUNT", "?")
+          commits = os.environ.get("COMMITS", "").strip()
+          commit_lines = commits.splitlines()[:6]
+          commits_preview = "\n".join(commit_lines)
+          if len(commits.splitlines()) > 6:
+              commits_preview += "\n..."
+
+          merge_ok = os.environ.get("MERGE_OK") == "true"
+          test_ok = os.environ.get("TEST_OK") == "true"
+
+          if merge_ok and test_ok:
+              header = f"🔔 <b>watgbridge 上游有新更新（{html.escape(ver)}）</b>"
+              status = "✅ <b>預試合併無衝突，編譯與單元測試全部通過</b>"
+              link = os.environ.get("PR_URL", "")
+              link_label = "查看預合併 PR"
+              tip = "若要升級，直接跟 AI 說「合併 watgbridge PR 並部署到 hostdzire」即可。"
+          elif merge_ok:
+              header = f"⚠️ <b>watgbridge 上游有新更新（{html.escape(ver)}）</b>"
+              status = "⚠️ <b>預試合併無衝突，但編譯或測試失敗</b>（未影響線上）"
+              link = os.environ.get("PR_URL", "")
+              link_label = "查看 PR 與錯誤詳情"
+              tip = "請交給 AI 檢查測試失敗原因後再更新。"
+          else:
+              conflicts = os.environ.get("CONFLICTS", "").strip()
+              header = f"⚠️ <b>watgbridge 上游有新更新（{html.escape(ver)}）</b>"
+              status = f"⚠️ <b>自動預合併有衝突</b>（未影響線上）\n衝突檔案：<code>{html.escape(conflicts)}</code>"
+              link = os.environ.get("ISSUE_URL", "")
+              link_label = "查看衝突 Issue"
+              tip = "若要升級，請直接請 AI 幫你解衝突並部署到 hostdzire。"
+
+          parts = [
+              header,
+              f"新增 {html.escape(count)} 個提交｜{status}",
+              f"<pre>{html.escape(commits_preview)}</pre>",
+          ]
+          if link:
+              parts.append(f"🔗 <a href=\"{html.escape(link, quote=True)}\">{link_label}</a>")
+          parts.append(f"💡 {tip}")
+
+          payload = json.dumps({
+              "chat_id": chat_id,
+              "text": "\n\n".join(parts),
+              "parse_mode": "HTML",
+              "disable_web_page_preview": True,
+          }).encode("utf-8")
+
+          req = urllib.request.Request(
+              f"https://api.telegram.org/bot{token}/sendMessage",
+              data=payload,
+              headers={"Content-Type": "application/json"},
+          )
+          with urllib.request.urlopen(req, timeout=20) as resp:
+              body = json.loads(resp.read().decode("utf-8"))
+              if not body.get("ok"):
+                  raise SystemExit(f"Telegram API error: {body}")
+          print("Telegram notification sent.")
+          PY
