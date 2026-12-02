@@ -26,6 +26,7 @@ jobs:
     runs-on: ubuntu-latest
     env:
       UPSTREAM_REPO: akshettrj/watgbridge
+      GH_REPO: ${{ github.repository }}
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
       TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
