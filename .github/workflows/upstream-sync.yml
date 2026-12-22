@@ -1,4 +1,4 @@
-name: Monitor Upstream watgbridge
+name: Auto Sync & Deploy watgbridge
 
 on:
   schedule:
@@ -7,7 +7,12 @@ on:
   workflow_dispatch:
     inputs:
       test_notify:
-        description: "Send a test Telegram notification even if already up to date"
+        description: "Send a test Telegram notification & check hostdzire status even if up to date"
+        required: false
+        default: false
+        type: boolean
+      deploy_only:
+        description: "Skip upstream sync and directly run deploy on hostdzire"
         required: false
         default: false
         type: boolean
@@ -22,7 +27,7 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  check-upstream:
+  sync-and-deploy:
     runs-on: ubuntu-latest
     env:
       UPSTREAM_REPO: akshettrj/watgbridge
@@ -30,6 +35,7 @@ jobs:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
       TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
 
     steps:
       - name: Checkout fork
@@ -38,6 +44,7 @@ jobs:
           fetch-depth: 0
 
       - name: Fetch upstream and detect updates
+        if: inputs.deploy_only != true
         id: check
         run: |
           git remote add upstream "https://github.com/${UPSTREAM_REPO}.git"
@@ -82,9 +89,27 @@ jobs:
           fi
           echo "already_notified=$ALREADY" >> "$GITHUB_OUTPUT"
 
-      - name: Send test notification when already up to date
-        if: steps.check.outputs.has_updates == 'false' && inputs.test_notify == true
+      - name: Verify hostdzire status & send test notification when already up to date
+        if: inputs.deploy_only != true && steps.check.outputs.has_updates == 'false' && inputs.test_notify == true
+        env:
+          LATEST_TAG: ${{ steps.check.outputs.latest_tag }}
+          UPSTREAM_SHORT: ${{ steps.check.outputs.upstream_short }}
+          HOSTDZIRE_HOST: ${{ secrets.HOSTDZIRE_HOST }}
+          HOSTDZIRE_HOST_KEY: ${{ secrets.HOSTDZIRE_HOST_KEY }}
+          HOSTDZIRE_SSH_KEY: ${{ secrets.HOSTDZIRE_SSH_KEY }}
         run: |
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$HOSTDZIRE_SSH_KEY" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          printf '%s\n' "$HOSTDZIRE_HOST_KEY" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/known_hosts
+
+          HOST_STATUS="$(ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=15 -i ~/.ssh/id_ed25519 "root@${HOSTDZIRE_HOST}" status)"
+          rm -f ~/.ssh/id_ed25519
+          echo "$HOST_STATUS"
+          export HOST_STATUS
+
           python3 - <<'PY'
           import html, json, os, urllib.request
 
@@ -94,10 +119,13 @@ jobs:
               raise SystemExit("TG_BOT_TOKEN or TG_CHAT_ID secret is missing")
 
           tag = os.environ.get("LATEST_TAG", "") or os.environ.get("UPSTREAM_SHORT", "")
+          host_status = os.environ.get("HOST_STATUS", "").strip()
           msg = (
-              "✅ <b>watgbridge 上游監控測試成功</b>\n\n"
-              f"目前你的 fork（<code>tod-zhang/watgbridge</code>）已包含上游最新進度（<code>{html.escape(tag)}</code>）。\n"
-              "之後每 6 小時會自動檢查一次；一旦上游發新版，會自動預試合併、跑完編譯與測試，並第一時間在這裡通知你。"
+              "✅ <b>watgbridge 自動同步與部署管線測試成功</b>\n\n"
+              f"目前 <code>tod-zhang/watgbridge</code> 已包含上游最新進度（<code>{html.escape(tag)}</code>），"
+              "且 GitHub Actions → <code>hostdzire</code> 受限 SSH 連線正常。\n\n"
+              f"<b>hostdzire 線上狀態：</b>\n<pre>{html.escape(host_status)}</pre>\n\n"
+              "之後每 6 小時會自動檢查一次：無衝突且編譯測試通過將自動合併並部署（異常自動回滾）；有衝突或測試失敗則會停下來通知你。"
           )
           payload = json.dumps({
               "chat_id": chat_id,
@@ -116,18 +144,15 @@ jobs:
                   raise SystemExit(f"Telegram API error: {body}")
           print("Test Telegram notification sent.")
           PY
-        env:
-          LATEST_TAG: ${{ steps.check.outputs.latest_tag }}
-          UPSTREAM_SHORT: ${{ steps.check.outputs.upstream_short }}
 
       - name: Set up Go
-        if: steps.check.outputs.has_updates == 'true' && (steps.check.outputs.already_notified == 'false' || inputs.test_notify == true)
+        if: inputs.deploy_only != true && steps.check.outputs.has_updates == 'true' && (steps.check.outputs.already_notified == 'false' || inputs.test_notify == true)
         uses: actions/setup-go@v5
         with:
           go-version-file: go.mod
 
       - name: Attempt merge, test, and build
-        if: steps.check.outputs.has_updates == 'true' && (steps.check.outputs.already_notified == 'false' || inputs.test_notify == true)
+        if: inputs.deploy_only != true && steps.check.outputs.has_updates == 'true' && (steps.check.outputs.already_notified == 'false' || inputs.test_notify == true)
         id: merge
         run: |
           git config user.name "github-actions[bot]"
@@ -182,10 +207,10 @@ jobs:
         run: |
           VER="${LATEST_TAG:-$UPSTREAM_SHORT}"
           TITLE="chore: sync upstream watgbridge (${VER})"
-          STATUS_LINE="✅ 合併無衝突，\`go test ./...\` 與 \`go build\` 均已通過"
+          STATUS_LINE="✅ 合併無衝突，\`go test ./...\` 與 \`go build\` 均已通過，將自動合併並部署至 \`hostdzire\`"
           ERR_SECTION=""
           if [[ "$TEST_OK" != "true" ]]; then
-            STATUS_LINE="⚠️ 合併無衝突，但編譯或測試失敗（請檢查下方錯誤日誌）"
+            STATUS_LINE="⚠️ 合併無衝突，但編譯或測試失敗（已暫停自動合併與部署，請檢查下方錯誤日誌）"
             ERR_SECTION=$'\n### 錯誤摘要\n```\n'"${ERROR_TAIL}"$'\n```\n'
           fi
 
@@ -201,18 +226,46 @@ jobs:
           ${COMMITS}
           \`\`\`
           ${ERR_SECTION}
-          確認要更新線上服務時，合併此 PR 並在 \`hostdzire\` 執行 \`cd /opt/watgbridge && git pull && docker compose up -d --build\`（或直接請 AI 幫你完成）。
           EOF_BODY
           )
 
           EXISTING=$(gh pr list --head upstream-sync --state open --json number --jq '.[0].number // ""')
           if [[ -n "$EXISTING" ]]; then
             gh pr edit "$EXISTING" --title "$TITLE" --body "$BODY"
+            PR_NUM="$EXISTING"
             URL=$(gh pr view "$EXISTING" --json url --jq '.url')
           else
             URL=$(gh pr create --base main --head upstream-sync --title "$TITLE" --body "$BODY")
+            PR_NUM=$(gh pr view "$URL" --json number --jq '.number')
           fi
+          echo "number=$PR_NUM" >> "$GITHUB_OUTPUT"
           echo "url=$URL" >> "$GITHUB_OUTPUT"
+
+      - name: Auto-merge Pull Request
+        if: steps.merge.outputs.merge_ok == 'true' && steps.merge.outputs.test_ok == 'true'
+        id: auto_merge
+        env:
+          PR_NUMBER: ${{ steps.pr.outputs.number }}
+        run: |
+          MERGED=false
+          for attempt in 1 2 3 4 5; do
+            if (cd /tmp && gh pr merge "$PR_NUMBER" -R "$GH_REPO" --merge) > /tmp/merge.log 2>&1; then
+              MERGED=true
+              break
+            fi
+            echo "Auto-merge attempt $attempt failed; retrying in 3s..."
+            cat /tmp/merge.log
+            sleep 3
+          done
+          cat /tmp/merge.log
+          echo "merged=$MERGED" >> "$GITHUB_OUTPUT"
+          if [[ "$MERGED" != "true" ]]; then
+            {
+              echo "merge_err<<EOF_MERR"
+              tail -n 15 /tmp/merge.log 2>/dev/null || true
+              echo "EOF_MERR"
+            } >> "$GITHUB_OUTPUT"
+          fi
 
       - name: Open or update Conflict Issue (merge conflict)
         if: steps.merge.outputs.merge_ok == 'false'
@@ -254,15 +307,65 @@ jobs:
           fi
           echo "url=$URL" >> "$GITHUB_OUTPUT"
 
-      - name: Notify Telegram
-        if: steps.check.outputs.has_updates == 'true' && (steps.check.outputs.already_notified == 'false' || inputs.test_notify == true)
+      - name: Deploy to hostdzire
+        if: inputs.deploy_only == true || steps.auto_merge.outputs.merged == 'true'
+        id: deploy
         env:
+          HOSTDZIRE_HOST: ${{ secrets.HOSTDZIRE_HOST }}
+          HOSTDZIRE_HOST_KEY: ${{ secrets.HOSTDZIRE_HOST_KEY }}
+          HOSTDZIRE_SSH_KEY: ${{ secrets.HOSTDZIRE_SSH_KEY }}
+        run: |
+          if [[ -z "$HOSTDZIRE_HOST" || -z "$HOSTDZIRE_SSH_KEY" || -z "$HOSTDZIRE_HOST_KEY" ]]; then
+            echo "Missing HOSTDZIRE_* deploy secrets" | tee /tmp/deploy.log
+            echo "deploy_ok=false" >> "$GITHUB_OUTPUT"
+            echo "rolled_back=false" >> "$GITHUB_OUTPUT"
+            echo "deploy_tail=Missing HOSTDZIRE_* deploy secrets" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+          printf '%s\n' "$HOSTDZIRE_SSH_KEY" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+          printf '%s\n' "$HOSTDZIRE_HOST_KEY" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/known_hosts
+
+          DEPLOY_OK=false
+          if ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=15 -o ServerAliveInterval=15 -i ~/.ssh/id_ed25519 "root@${HOSTDZIRE_HOST}" deploy > /tmp/deploy.log 2>&1; then
+            DEPLOY_OK=true
+          fi
+          rm -f ~/.ssh/id_ed25519
+
+          cat /tmp/deploy.log
+
+          ROLLED_BACK=false
+          if grep -q "ROLLED_BACK" /tmp/deploy.log 2>/dev/null; then
+            ROLLED_BACK=true
+          fi
+
+          echo "deploy_ok=$DEPLOY_OK" >> "$GITHUB_OUTPUT"
+          echo "rolled_back=$ROLLED_BACK" >> "$GITHUB_OUTPUT"
+          {
+            echo "deploy_tail<<EOF_DEPLOY"
+            tail -n 20 /tmp/deploy.log 2>/dev/null || true
+            echo "EOF_DEPLOY"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Notify Telegram
+        if: inputs.deploy_only == true || (steps.check.outputs.has_updates == 'true' && (steps.check.outputs.already_notified == 'false' || inputs.test_notify == true))
+        env:
+          DEPLOY_ONLY: ${{ inputs.deploy_only }}
           UPSTREAM_SHORT: ${{ steps.check.outputs.upstream_short }}
           LATEST_TAG: ${{ steps.check.outputs.latest_tag }}
           COMMIT_COUNT: ${{ steps.check.outputs.commit_count }}
           COMMITS: ${{ steps.check.outputs.commits }}
           MERGE_OK: ${{ steps.merge.outputs.merge_ok }}
           TEST_OK: ${{ steps.merge.outputs.test_ok }}
+          AUTO_MERGED: ${{ steps.auto_merge.outputs.merged }}
+          MERGE_ERR: ${{ steps.auto_merge.outputs.merge_err }}
+          DEPLOY_OK: ${{ steps.deploy.outputs.deploy_ok }}
+          ROLLED_BACK: ${{ steps.deploy.outputs.rolled_back }}
+          DEPLOY_TAIL: ${{ steps.deploy.outputs.deploy_tail }}
           CONFLICTS: ${{ steps.merge.outputs.conflicts }}
           PR_URL: ${{ steps.pr.outputs.url }}
           ISSUE_URL: ${{ steps.issue.outputs.url }}
@@ -276,45 +379,90 @@ jobs:
               print("TG_BOT_TOKEN or TG_CHAT_ID not configured; skipping Telegram notification.")
               raise SystemExit(0)
 
-          ver = os.environ.get("LATEST_TAG", "") or os.environ.get("UPSTREAM_SHORT", "")
-          count = os.environ.get("COMMIT_COUNT", "?")
-          commits = os.environ.get("COMMITS", "").strip()
-          commit_lines = commits.splitlines()[:6]
-          commits_preview = "\n".join(commit_lines)
-          if len(commits.splitlines()) > 6:
-              commits_preview += "\n..."
+          deploy_only = os.environ.get("DEPLOY_ONLY") == "true"
+          run_url = os.environ.get("RUN_URL", "")
+          deploy_ok = os.environ.get("DEPLOY_OK") == "true"
+          rolled_back = os.environ.get("ROLLED_BACK") == "true"
+          deploy_tail = os.environ.get("DEPLOY_TAIL", "").strip()
 
-          merge_ok = os.environ.get("MERGE_OK") == "true"
-          test_ok = os.environ.get("TEST_OK") == "true"
-
-          if merge_ok and test_ok:
-              header = f"🔔 <b>watgbridge 上游有新更新（{html.escape(ver)}）</b>"
-              status = "✅ <b>預試合併無衝突，編譯與單元測試全部通過</b>"
-              link = os.environ.get("PR_URL", "")
-              link_label = "查看預合併 PR"
-              tip = "若要升級，直接跟 AI 說「合併 watgbridge PR 並部署到 hostdzire」即可。"
-          elif merge_ok:
-              header = f"⚠️ <b>watgbridge 上游有新更新（{html.escape(ver)}）</b>"
-              status = "⚠️ <b>預試合併無衝突，但編譯或測試失敗</b>（未影響線上）"
-              link = os.environ.get("PR_URL", "")
-              link_label = "查看 PR 與錯誤詳情"
-              tip = "請交給 AI 檢查測試失敗原因後再更新。"
+          if deploy_only:
+              if deploy_ok:
+                  header = "✅ <b>watgbridge 手動部署至 hostdzire 完成</b>"
+              else:
+                  rb_note = "（已自動回滾至舊版）" if rolled_back else ""
+                  header = f"❌ <b>watgbridge 手動部署至 hostdzire 失敗{rb_note}</b>"
+              parts = [header]
+              if deploy_tail:
+                  parts.append(f"<pre>{html.escape(deploy_tail[-1500:])}</pre>")
+              if run_url:
+                  parts.append(f"🔗 <a href=\"{html.escape(run_url, quote=True)}\">查看 Actions 日誌</a>")
           else:
-              conflicts = os.environ.get("CONFLICTS", "").strip()
-              header = f"⚠️ <b>watgbridge 上游有新更新（{html.escape(ver)}）</b>"
-              status = f"⚠️ <b>自動預合併有衝突</b>（未影響線上）\n衝突檔案：<code>{html.escape(conflicts)}</code>"
-              link = os.environ.get("ISSUE_URL", "")
-              link_label = "查看衝突 Issue"
-              tip = "若要升級，請直接請 AI 幫你解衝突並部署到 hostdzire。"
+              ver = os.environ.get("LATEST_TAG", "") or os.environ.get("UPSTREAM_SHORT", "")
+              count = os.environ.get("COMMIT_COUNT", "?")
+              commits = os.environ.get("COMMITS", "").strip()
+              commit_lines = commits.splitlines()[:6]
+              commits_preview = "\n".join(commit_lines)
+              if len(commits.splitlines()) > 6:
+                  commits_preview += "\n..."
 
-          parts = [
-              header,
-              f"新增 {html.escape(count)} 個提交｜{status}",
-              f"<pre>{html.escape(commits_preview)}</pre>",
-          ]
-          if link:
-              parts.append(f"🔗 <a href=\"{html.escape(link, quote=True)}\">{link_label}</a>")
-          parts.append(f"💡 {tip}")
+              merge_ok = os.environ.get("MERGE_OK") == "true"
+              test_ok = os.environ.get("TEST_OK") == "true"
+              auto_merged = os.environ.get("AUTO_MERGED") == "true"
+
+              if merge_ok and test_ok and auto_merged and deploy_ok:
+                  header = f"🚀 <b>watgbridge 已自動更新並部署上線（{html.escape(ver)}）</b>"
+                  status = "✅ <b>預檢通過 → PR 自動合併 → hostdzire 重建並通過 Telegram/WhatsApp 健康檢查</b>"
+                  link = os.environ.get("PR_URL", "")
+                  link_label = "查看已合併 PR"
+                  extra = ""
+                  tip = "無需人工操作。"
+              elif merge_ok and test_ok and auto_merged and not deploy_ok:
+                  rb_note = "，已自動回滾至舊版容器" if rolled_back else ""
+                  header = f"❌ <b>watgbridge PR 已合併，但 hostdzire 部署失敗（{html.escape(ver)}）</b>"
+                  status = f"❌ <b>部署/健康檢查未通過{rb_note}</b>"
+                  link = os.environ.get("PR_URL", "")
+                  link_label = "查看已合併 PR"
+                  extra = f"<pre>{html.escape(deploy_tail[-1200:])}</pre>" if deploy_tail else ""
+                  tip = "請查看 Actions 日誌或讓 AI 協助排查。"
+              elif merge_ok and test_ok and not auto_merged:
+                  header = f"⚠️ <b>watgbridge 預檢通過，但自動合併 PR 失敗（{html.escape(ver)}）</b>"
+                  status = "⚠️ <b>未動用線上服務</b>"
+                  link = os.environ.get("PR_URL", "")
+                  link_label = "查看預合併 PR"
+                  merge_err = os.environ.get("MERGE_ERR", "").strip()
+                  extra = f"<pre>{html.escape(merge_err[-800:])}</pre>" if merge_err else ""
+                  tip = "請手動合併 PR 或交給 AI 處理。"
+              elif merge_ok:
+                  header = f"⚠️ <b>watgbridge 上游有新更新（{html.escape(ver)}）</b>"
+                  status = "⚠️ <b>預試合併無衝突，但編譯或測試失敗</b>（未合併、未影響線上）"
+                  link = os.environ.get("PR_URL", "")
+                  link_label = "查看 PR 與錯誤詳情"
+                  extra = ""
+                  tip = "請交給 AI 檢查測試失敗原因後再更新。"
+              else:
+                  conflicts = os.environ.get("CONFLICTS", "").strip()
+                  header = f"⚠️ <b>watgbridge 上游有新更新（{html.escape(ver)}）</b>"
+                  status = f"⚠️ <b>自動預合併有衝突</b>（未影響線上）\n衝突檔案：<code>{html.escape(conflicts)}</code>"
+                  link = os.environ.get("ISSUE_URL", "")
+                  link_label = "查看衝突 Issue"
+                  extra = ""
+                  tip = "若要升級，請直接請 AI 幫你解衝突並部署到 hostdzire。"
+
+              parts = [
+                  header,
+                  f"新增 {html.escape(count)} 個提交｜{status}",
+                  f"<pre>{html.escape(commits_preview)}</pre>",
+              ]
+              if extra:
+                  parts.append(extra)
+              links = []
+              if link:
+                  links.append(f"<a href=\"{html.escape(link, quote=True)}\">{link_label}</a>")
+              if run_url:
+                  links.append(f"<a href=\"{html.escape(run_url, quote=True)}\">Actions 日誌</a>")
+              if links:
+                  parts.append("🔗 " + " ｜ ".join(links))
+              parts.append(f"💡 {tip}")
 
           payload = json.dumps({
               "chat_id": chat_id,
@@ -334,3 +482,11 @@ jobs:
                   raise SystemExit(f"Telegram API error: {body}")
           print("Telegram notification sent.")
           PY
+
+      - name: Fail workflow if auto-merge or deploy failed
+        if: >-
+          (steps.auto_merge.outcome == 'success' && steps.auto_merge.outputs.merged == 'false') ||
+          (steps.deploy.outcome == 'success' && steps.deploy.outputs.deploy_ok == 'false')
+        run: |
+          echo "Auto-merge or deploy failed; see logs above." >&2
+          exit 1
